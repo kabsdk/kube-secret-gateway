@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [v0.3.0] - 2026-12-14
+
 ### Breaking
 
 - ksg refuses an authentication Secret whose `password` is shorter than 16
@@ -90,7 +92,8 @@ Initial release of ksg and ksg-agent, including authenticated Secret delivery,
 atomic host-file synchronization, Kubernetes watches and RBAC, TLS, Prometheus
 metrics, systemd examples, CI, and versioned release artifacts.
 
-[Unreleased]: https://github.com/kabsdk/kube-secret-gateway/compare/v0.2.1...HEAD
+[Unreleased]: https://github.com/kabsdk/kube-secret-gateway/compare/v0.3.0...HEAD
+[v0.3.0]: https://github.com/kabsdk/kube-secret-gateway/compare/v0.2.1...v0.3.0
 [v0.2.1]: https://github.com/kabsdk/kube-secret-gateway/compare/v0.2.0...v0.2.1
 [v0.2.0]: https://github.com/kabsdk/kube-secret-gateway/compare/v0.1.0...v0.2.0
 [v0.1.0]: https://github.com/kabsdk/kube-secret-gateway/releases/tag/v0.1.0

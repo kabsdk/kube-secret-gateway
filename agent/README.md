@@ -38,7 +38,7 @@ checksums, and install it. For example, on Linux AMD64:
 
 ```sh
 # Example release; replace this with the version you want to install.
-version=v0.2.0
+version=v0.3.0
 asset="kube-secret-gateway-agent-${version}-linux-amd64"
 base="https://github.com/kabsdk/kube-secret-gateway/releases/download/${version}"
 
