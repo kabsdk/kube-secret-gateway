@@ -56,6 +56,10 @@ which proves the binary was built by this repository's release workflow:
 gh attestation verify "$asset" --repo kabsdk/kube-secret-gateway
 ```
 
+`gh attestation` needs GitHub CLI 2.49.0 or newer. Some distribution packages
+are older; install a current release from <https://cli.github.com> if the
+command is missing.
+
 ARM64 hosts use the corresponding `linux-arm64` asset.
 
 Install the example configuration and systemd service:

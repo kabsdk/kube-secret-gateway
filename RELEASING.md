@@ -77,6 +77,8 @@ gh attestation verify /tmp/ksg-release/kube-secret-gateway-agent-"$version"-linu
   --repo kabsdk/kube-secret-gateway
 ```
 
+`gh attestation` needs GitHub CLI 2.49.0 or newer.
+
 Deployments should pin an exact version or image digest. The Ansible role
 should likewise require an explicit agent version and verify the downloaded
 binary against `SHA256SUMS`; it must not install an implicit latest version.
