@@ -18,6 +18,8 @@ package fetch
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -174,6 +176,9 @@ func (r *Runner) Sync(ctx context.Context, e config.Exposure) (changed bool, err
 	case errors.Is(err, gateway.ErrNotModified):
 		log.Debug("unchanged")
 		return false, nil
+	case errors.Is(err, gateway.ErrUnauthorized) && strings.HasSuffix(password, "\n"):
+		return false, fmt.Errorf("%w; passwordFile %s ends with a line break, which is sent as part of the password",
+			err, e.Auth.PasswordFile)
 	case err != nil:
 		return false, err
 	}
@@ -181,16 +186,24 @@ func (r *Runner) Sync(ctx context.Context, e config.Exposure) (changed bool, err
 	// Every target key must be in the response before any files are changed.
 	var missing []string
 	for _, target := range e.Targets {
-		if _, ok := result.Values[target.Key]; !ok {
-			missing = append(missing, target.Key)
+		for _, key := range target.SourceKeys() {
+			if _, ok := result.Values[key]; !ok && !slices.Contains(missing, key) {
+				missing = append(missing, key)
+			}
 		}
 	}
 	if len(missing) > 0 {
 		return false, fmt.Errorf("exposure %q does not contain target key(s) %s (it contains %s)",
 			e.Name, strings.Join(missing, ", "), strings.Join(slices.Sorted(maps.Keys(result.Values)), ", "))
 	}
+	contents := make([][]byte, len(e.Targets))
+	for i, target := range e.Targets {
+		if contents[i], err = render(target, result.Values); err != nil {
+			return false, fmt.Errorf("exposure %q: %w", e.Name, err)
+		}
+	}
 
-	if err := install(e.Targets, result.Values); err != nil {
+	if err := install(e.Targets, contents); err != nil {
 		return false, fmt.Errorf("exposure %q: %w", e.Name, err)
 	}
 	if err := touchStamp(r.stampPath(e)); err != nil {
@@ -206,7 +219,8 @@ func (r *Runner) Sync(ctx context.Context, e config.Exposure) (changed bool, err
 	// The ETag commits the complete sync, including onChangeCommand. Keeping
 	// the old tag when the command fails makes the next poll fetch and retry
 	// instead of accepting a 304 and silently leaving the consumer stale.
-	if err := writeFile(r.etagPath(e), []byte(result.ETag+"\n"), 0o600); err != nil {
+	state := result.ETag + "\n" + targetsFingerprint(e) + "\n"
+	if err := writeFile(r.etagPath(e), []byte(state), 0o600); err != nil {
 		return true, fmt.Errorf("exposure %q: recording the ETag: %w", e.Name, err)
 	}
 
@@ -215,8 +229,10 @@ func (r *Runner) Sync(ctx context.Context, e config.Exposure) (changed bool, err
 
 // currentETag is the stored tag, or "" to fetch unconditionally. The tag
 // describes files on disk, so it is only trusted while every one of them is
-// present with the mode the configuration asks for. A deleted or chmod-ed file
-// therefore reinstalls every target rather than being left alone.
+// present with the mode, owner and group the configuration asks for, and
+// while the targets are configured as they were when the tag was stored. A
+// deleted, chmod-ed or chown-ed file, or a changed target, therefore
+// reinstalls every target rather than being left alone.
 func (r *Runner) currentETag(e config.Exposure) (string, error) {
 	for _, f := range e.Targets {
 		info, err := os.Stat(f.Path)
@@ -225,7 +241,7 @@ func (r *Runner) currentETag(e config.Exposure) (string, error) {
 			return "", nil
 		case err != nil:
 			return "", fmt.Errorf("exposure %q: %s: %w", e.Name, f.Path, err)
-		case info.Mode().Perm() != f.Mode:
+		case info.Mode().Perm() != f.Mode, !ownedAsConfigured(info, f):
 			return "", nil
 		}
 	}
@@ -236,7 +252,41 @@ func (r *Runner) currentETag(e config.Exposure) (string, error) {
 	case err != nil:
 		return "", fmt.Errorf("exposure %q: reading the stored ETag: %w", e.Name, err)
 	}
-	return strings.TrimSpace(string(data)), nil
+	etag, fingerprint, _ := strings.Cut(strings.TrimSpace(string(data)), "\n")
+	if fingerprint != targetsFingerprint(e) {
+		return "", nil
+	}
+	return etag, nil
+}
+
+// targetsFingerprint identifies everything the configuration says about the
+// exposure's files. The server's ETag only covers the values, so without this
+// a change such as a new env variable, another key in a bundle or a removed
+// owner would be answered with 304 and never reach the disk until the Secret
+// next changed.
+func targetsFingerprint(e config.Exposure) string {
+	h := sha256.New()
+	for _, t := range e.Targets {
+		fmt.Fprintf(h, "path=%q mode=%o uid=%d gid=%d key=%q keys=%q", t.Path, t.Mode, t.UID, t.GID, t.Key, t.Keys)
+		for _, v := range t.Env {
+			fmt.Fprintf(h, " env=%q:%q", v.Name, v.Key)
+		}
+		h.Write([]byte{'\n'})
+	}
+	return "targets-sha256:" + hex.EncodeToString(h.Sum(nil))
+}
+
+// ownedAsConfigured reports whether a file has the owner and group the target
+// asks for. Parts the target leaves unset always match.
+func ownedAsConfigured(info fs.FileInfo, t config.Target) bool {
+	if !t.OwnershipSet() {
+		return true
+	}
+	uid, gid, ok := fileOwner(info)
+	if !ok {
+		return true
+	}
+	return (t.UID < 0 || uid == t.UID) && (t.GID < 0 || gid == t.GID)
 }
 
 func (r *Runner) etagPath(e config.Exposure) string {
@@ -271,7 +321,7 @@ func touchStamp(path string) error {
 // is renamed until every temporary file has been written and flushed. Each
 // rename is atomic, but the sequence of renames is not a filesystem
 // transaction; the caller commits the ETag only after the sequence completes.
-func install(files []config.Target, values map[string][]byte) error {
+func install(files []config.Target, contents [][]byte) error {
 	temps := make([]string, 0, len(files))
 	defer func() {
 		// Anything still listed here was not renamed: remove it.
@@ -282,8 +332,8 @@ func install(files []config.Target, values map[string][]byte) error {
 		}
 	}()
 
-	for _, f := range files {
-		tmp, err := writeTemp(f.Path, values[f.Key], f.Mode)
+	for i, f := range files {
+		tmp, err := writeTemp(f.Path, contents[i], f.Mode, f.UID, f.GID)
 		if err != nil {
 			return err
 		}
@@ -307,8 +357,10 @@ func install(files []config.Target, values map[string][]byte) error {
 
 // writeTemp writes data to a new file in the destination's directory and
 // returns its path. The file is created with the destination's mode, never
-// wider, so the value is not briefly world-readable.
-func writeTemp(path string, data []byte, mode fs.FileMode) (string, error) {
+// wider, so the value is not briefly world-readable, and given its owner and
+// group before the rename, so the consumer never sees a file it cannot read.
+// A uid or gid of -1 leaves that part of the ownership unchanged.
+func writeTemp(path string, data []byte, mode fs.FileMode, uid, gid int) (string, error) {
 	dir, base := filepath.Split(path)
 	f, err := os.CreateTemp(dir, "."+base+".tmp")
 	if err != nil {
@@ -316,6 +368,12 @@ func writeTemp(path string, data []byte, mode fs.FileMode) (string, error) {
 	}
 	tmp := f.Name()
 	err = func() error {
+		// Chown comes first: changing the owner can clear mode bits.
+		if uid >= 0 || gid >= 0 {
+			if err := f.Chown(uid, gid); err != nil {
+				return err
+			}
+		}
 		// CreateTemp makes the file 0600; Chmod applies the configured mode
 		// without the umask interfering.
 		if err := f.Chmod(mode); err != nil {
@@ -339,7 +397,7 @@ func writeTemp(path string, data []byte, mode fs.FileMode) (string, error) {
 // writeFile replaces path atomically. It is used for the small state files,
 // which are not Secret values.
 func writeFile(path string, data []byte, mode fs.FileMode) error {
-	tmp, err := writeTemp(path, data, mode)
+	tmp, err := writeTemp(path, data, mode, -1, -1)
 	if err != nil {
 		return err
 	}

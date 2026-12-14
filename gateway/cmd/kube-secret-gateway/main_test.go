@@ -36,8 +36,8 @@ func TestEndToEnd(t *testing.T) {
 func testEndToEnd(t *testing.T, secure bool) {
 	kube := newFakeKube(t)
 	kube.set("certificates", "my-cert", map[string][]byte{"tls.crt": []byte("CERT-V1"), "tls.key": []byte("KEY-MATERIAL")})
-	kube.set("certificate-auth", "fetcher", map[string][]byte{"username": []byte("fetcher"), "password": []byte("e2e-password")})
-	kube.set("monitoring", "scrape-credentials", map[string][]byte{"username": []byte("prometheus"), "password": []byte("scrape-password")})
+	kube.set("certificate-auth", "fetcher", map[string][]byte{"username": []byte("fetcher"), "password": []byte("e2e-password-0001")})
+	kube.set("monitoring", "scrape-credentials", map[string][]byte{"username": []byte("prometheus"), "password": []byte("scrape-password-0001")})
 	apiServer := httptest.NewServer(kube)
 	t.Cleanup(apiServer.Close)
 
@@ -109,7 +109,7 @@ exposures:
 		return resp.StatusCode, string(b), nil
 	}
 	get := func(path string) (int, string) {
-		code, b, err := do(client, scheme+"://"+addr+path, func(r *http.Request) { r.SetBasicAuth("fetcher", "e2e-password") })
+		code, b, err := do(client, scheme+"://"+addr+path, func(r *http.Request) { r.SetBasicAuth("fetcher", "e2e-password-0001") })
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -118,7 +118,7 @@ exposures:
 	scrape := func(path string, withCredentials bool) (int, string) {
 		code, b, _ := do(http.DefaultClient, "http://"+metricsAddr+path, func(r *http.Request) {
 			if withCredentials {
-				r.SetBasicAuth("prometheus", "scrape-password")
+				r.SetBasicAuth("prometheus", "scrape-password-0001")
 			}
 		})
 		return code, b
@@ -210,7 +210,7 @@ exposures:
 	if v := kube.violations(); len(v) > 0 {
 		t.Errorf("unrestricted list/watch requests: %v", v)
 	}
-	for _, s := range []string{"CERT-V1", "CERT-V2", "KEY-MATERIAL", "e2e-password", "scrape-password", "LATE"} {
+	for _, s := range []string{"CERT-V1", "CERT-V2", "KEY-MATERIAL", "e2e-password-0001", "scrape-password-0001", "LATE"} {
 		if strings.Contains(logs.String(), s) {
 			t.Errorf("logs contain %q", s)
 		}

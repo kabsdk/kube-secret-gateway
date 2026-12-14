@@ -258,14 +258,14 @@ func TestAuthenticationAndPasswordRotation(t *testing.T) {
 			t.Fatal("Basic challenge missing")
 		}
 	}
-	h.source.set(authRef, "auth-uid", credentials(username, "rotated"))
+	h.source.set(authRef, "auth-uid", credentials(username, "rotated-password-0001"))
 	expectStatus(t, h.do("/exposures/nginx-tls"), http.StatusUnauthorized)
-	expectStatus(t, h.do("/exposures/nginx-tls", withAuth(username, "rotated")), http.StatusOK)
+	expectStatus(t, h.do("/exposures/nginx-tls", withAuth(username, "rotated-password-0001")), http.StatusOK)
 
 	h.source.set(authRef, "auth-uid", map[string][]byte{"username": []byte(username)})
-	expectStatus(t, h.do("/exposures/nginx-tls", withAuth(username, "rotated")), http.StatusServiceUnavailable)
+	expectStatus(t, h.do("/exposures/nginx-tls", withAuth(username, "rotated-password-0001")), http.StatusServiceUnavailable)
 	h.source.remove(authRef)
-	expectStatus(t, h.do("/exposures/nginx-tls", withAuth(username, "rotated")), http.StatusServiceUnavailable)
+	expectStatus(t, h.do("/exposures/nginx-tls", withAuth(username, "rotated-password-0001")), http.StatusServiceUnavailable)
 }
 
 func TestCIDRRestrictionsAndTrustedProxies(t *testing.T) {

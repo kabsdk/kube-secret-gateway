@@ -63,6 +63,7 @@ func setup(t *testing.T, exposures string) (configPath, installDir string, gw *g
 	body := fmt.Sprintf(`
 gateway:
   url: %s
+  allowHTTP: true
 metrics:
   listenAddress: "127.0.0.1:0"
 exposures:
@@ -208,6 +209,22 @@ func TestCheckCatchesAnUnreadablePasswordFile(t *testing.T) {
 	}
 	if !strings.Contains(stderr, "passwordFile") {
 		t.Fatalf("stderr = %q", stderr)
+	}
+}
+
+func TestCheckWarnsAboutATrailingLineBreakInAPasswordFile(t *testing.T) {
+	configPath, _, _ := setup(t, "")
+	passwordFile := filepath.Join(filepath.Dir(configPath), "password")
+	if err := os.WriteFile(passwordFile, []byte("hunter2\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// A warning, not an error: the password may really end with a newline.
+	code, stderr := exec(t, context.Background(), "-config", configPath, "-check")
+	if code != 0 {
+		t.Fatalf("exit code %d, want 0\n%s", code, stderr)
+	}
+	if !strings.Contains(stderr, "ends with a line break") || !strings.Contains(stderr, "my-cert") {
+		t.Fatalf("stderr = %q, want a warning naming the exposure", stderr)
 	}
 }
 

@@ -118,7 +118,7 @@ func start(t *testing.T, password string) *env {
 	e := &env{t: t, api: kubetest.New(), binary: agentBinary(t), dir: t.TempDir()}
 	e.stateDir = filepath.Join(e.dir, "state")
 	e.api.Apply(certRef, map[string][]byte{"tls.crt": []byte("CERT-1"), "tls.key": []byte("KEY-1"), "ca.crt": []byte("CA")})
-	e.api.Apply(authRef, map[string][]byte{"username": []byte("fetcher"), "password": []byte("s3cret")})
+	e.api.Apply(authRef, map[string][]byte{"username": []byte("fetcher"), "password": []byte("long-enough-s3cret")})
 
 	cfg, err := config.Parse([]byte(gatewayConfig))
 	if err != nil {
@@ -168,6 +168,7 @@ func start(t *testing.T, password string) *env {
 	agentConfig := fmt.Sprintf(`
 gateway:
   url: %[1]s
+  allowHTTP: true
 exposures:
   - name: my-cert
     auth: {username: fetcher, passwordFile: %[2]s}
@@ -273,7 +274,7 @@ func (e *env) expectAbsent(name string) {
 // without downloading, pick up a renewal as one consistent set, and fetch
 // once more after the Secret is recreated.
 func TestInstallPollRotate(t *testing.T) {
-	e := start(t, "s3cret")
+	e := start(t, "long-enough-s3cret")
 
 	if got := e.mustSync("my-cert"); got != http.StatusOK {
 		t.Fatalf("first sync answered %d, want 200", got)
@@ -323,7 +324,7 @@ func TestFailuresInstallNothing(t *testing.T) {
 	}
 
 	t.Run("503 when a configured key is missing", func(t *testing.T) {
-		e := start(t, "s3cret")
+		e := start(t, "long-enough-s3cret")
 		e.apply(strictRef, map[string][]byte{"tls.crt": []byte("STRICT-CERT")})
 		expectFailure(t, e, "strict", "503")
 		e.expectAbsent("strict.crt")
@@ -341,7 +342,7 @@ func TestFailuresInstallNothing(t *testing.T) {
 	})
 
 	t.Run("404 outside allowedCidrs", func(t *testing.T) {
-		e := start(t, "s3cret")
+		e := start(t, "long-enough-s3cret")
 		expectFailure(t, e, "elsewhere", "404")
 		e.expectAbsent("elsewhere.crt")
 	})

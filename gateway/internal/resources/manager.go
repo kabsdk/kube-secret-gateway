@@ -9,6 +9,11 @@
 //   - after any watch failure resynchronizes with a fresh list before
 //     watching again, retrying with capped, jittered exponential backoff.
 //
+// When the API is unreachable the last known state is kept and served. When
+// the API answers that ksg may no longer read a Secret (401 or 403), the
+// cached state is dropped: revoking ksg's RBAC must stop it serving, not
+// merely stop it updating.
+//
 // That goroutine is the only writer of its Secret's state, so list results,
 // watch events and reconciliation results are applied strictly in order.
 // Readers (HTTP handlers, metrics collectors) receive immutable snapshots and
@@ -307,6 +312,7 @@ func (m *Manager) list(ctx context.Context, r *resource) (string, error) {
 		if ctx.Err() == nil {
 			r.recordSyncError()
 			r.log.Warn("listing Secret failed", "error", describeError(err))
+			dropIfDenied(r, err)
 		}
 		return "", err
 	}
@@ -436,6 +442,12 @@ func (m *Manager) reconcile(ctx context.Context, r *resource) bool {
 	case err != nil:
 		if ctx.Err() == nil {
 			r.recordSyncError()
+			if dropIfDenied(r, err) {
+				// Relist rather than wait for the watch to fail: if access
+				// is back, or only get was refused, state is restored now.
+				r.log.Warn("reconciliation denied; resynchronizing", "error", describeError(err))
+				return false
+			}
 			r.log.Warn("reconciliation failed; keeping watch", "error", describeError(err))
 		}
 		return true
@@ -452,6 +464,28 @@ func (m *Manager) reconcile(ctx context.Context, r *resource) bool {
 		return false
 	}
 	r.log.Debug("reconciliation confirmed cached state", "resource_version", cur.ResourceVersion)
+	return true
+}
+
+// dropIfDenied discards the cached state when err says that ksg is no longer
+// allowed to read the Secret, and reports whether it did. Any other error, such as a timeout or an
+// unreachable API server, keeps the last known state.
+//
+// Dropping is safe because clients keep their installed files when ksg
+// answers 503; it only stops ksg handing out values it may no longer read.
+func dropIfDenied(r *resource, err error) bool {
+	if !apierrors.IsForbidden(err) && !apierrors.IsUnauthorized(err) {
+		return false
+	}
+	// Nothing cached means nothing to drop. A Secret that was never read
+	// stays unsynced, so startup still reports it as unreadable rather than
+	// as absent.
+	if !r.snapshot().Present {
+		return true
+	}
+	// Not a full sync: nothing was read, so LastSuccessfulSync stays as it is.
+	r.store(nil, false)
+	r.log.Error("access to Secret denied; dropped the cached state until access is restored")
 	return true
 }
 

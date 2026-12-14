@@ -306,6 +306,73 @@ func TestListFailureDuringInitialSync(t *testing.T) {
 	waitConnected(t, m, certRef)
 }
 
+func forbidden(ref exposure.SecretRef) error {
+	return apierrors.NewForbidden(schema.GroupResource{Resource: "secrets"}, ref.Name, errors.New("RBAC: access denied"))
+}
+
+func TestRevokedAccessOnListDropsCachedState(t *testing.T) {
+	api := kubetest.New()
+	api.Apply(certRef, data("tls.crt", "CERT"))
+	m := start(t, api, fastOptions(), certRef)
+	waitConnected(t, m, certRef)
+	lastSync := status(m, certRef).LastSuccessfulSync
+
+	// Revoking ksg's Role refuses every verb; the watch ends and the relist
+	// is denied.
+	for _, verb := range []kubetest.Verb{kubetest.List, kubetest.Watch, kubetest.Get} {
+		api.SetError(verb, certRef, forbidden(certRef))
+	}
+	api.CloseWatches(certRef)
+	waitAbsent(t, m, certRef)
+	if s := m.Secret(certRef); s.Data != nil {
+		t.Fatal("cached values kept after access was revoked")
+	}
+	if got := status(m, certRef).LastSuccessfulSync; !got.Equal(lastSync) {
+		t.Fatal("a denied request must not count as a successful sync")
+	}
+
+	for _, verb := range []kubetest.Verb{kubetest.List, kubetest.Watch, kubetest.Get} {
+		api.SetError(verb, certRef, nil)
+	}
+	eventually(t, "restored after access returns", func() bool { return m.Secret(certRef).Present })
+}
+
+func TestRevokedAccessOnReconcileDropsCachedState(t *testing.T) {
+	api := kubetest.New()
+	api.Apply(certRef, data("tls.crt", "CERT"))
+	opts := fastOptions()
+	opts.ReconcileInterval = 10 * time.Millisecond
+	m := start(t, api, opts, certRef)
+	waitConnected(t, m, certRef)
+
+	api.SetError(kubetest.Get, certRef, forbidden(certRef))
+	api.SetError(kubetest.List, certRef, forbidden(certRef))
+	waitAbsent(t, m, certRef)
+}
+
+func TestUnauthorizedDropsCachedState(t *testing.T) {
+	api := kubetest.New()
+	api.Apply(certRef, data("tls.crt", "CERT"))
+	m := start(t, api, fastOptions(), certRef)
+	waitConnected(t, m, certRef)
+
+	api.SetError(kubetest.List, certRef, apierrors.NewUnauthorized("token revoked"))
+	api.CloseWatches(certRef)
+	waitAbsent(t, m, certRef)
+}
+
+func TestDeniedInitialListStaysUnsynced(t *testing.T) {
+	api := kubetest.New()
+	api.SetError(kubetest.List, certRef, forbidden(certRef))
+	api.Apply(certRef, data("tls.crt", "CERT"))
+	m := start(t, api, fastOptions(), certRef)
+
+	eventually(t, "sync errors counted", func() bool { return status(m, certRef).SyncErrors >= 1 })
+	if s := m.Secret(certRef); s.Synced || s.Present {
+		t.Fatalf("snapshot = %+v, want unsynced: a Secret never read is not known to be absent", s)
+	}
+}
+
 func TestWaitSynced(t *testing.T) {
 	api := kubetest.New()
 	api.SetError(kubetest.List, certRef, errors.New("apiserver unavailable"))
@@ -383,7 +450,7 @@ func TestReconciliationFailureKeepsWatch(t *testing.T) {
 func TestDuplicateReferencesShareOneWatcher(t *testing.T) {
 	api := kubetest.New()
 	api.Apply(certRef, data("tls.crt", "CERT"))
-	api.Apply(authRef, data("username", "u", "password", "p"))
+	api.Apply(authRef, data("username", "u", "password", "long-enough-password"))
 	m := start(t, api, fastOptions(), certRef, authRef, certRef, certRef, authRef)
 	waitConnected(t, m, certRef)
 	waitConnected(t, m, authRef)

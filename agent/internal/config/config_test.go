@@ -3,7 +3,9 @@ package config_test
 import (
 	"errors"
 	"os"
+	"os/user"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -131,6 +133,72 @@ exposures:
 	}
 }
 
+func TestPlainHTTPNeedsAllowHTTP(t *testing.T) {
+	cfg := mustParse(t, strings.Replace(minimal, "  url: https://gateway.example.com", "  url: http://gateway.example.com\n  allowHTTP: true", 1))
+	if cfg.Gateway.URL.Scheme != "http" || !cfg.Gateway.AllowHTTP {
+		t.Fatalf("gateway = %+v", cfg.Gateway)
+	}
+}
+
+func TestTargetContentAndOwnership(t *testing.T) {
+	// A group that exists on any test machine, to resolve by name.
+	group, err := user.LookupGroupId(strconv.Itoa(os.Getgid()))
+	if err != nil {
+		t.Skipf("cannot name the current group: %v", err)
+	}
+	cfg := mustParse(t, `
+gateway:
+  url: https://gateway.example.com
+exposures:
+  - name: reporting-db
+    auth:
+      username: reporting
+      passwordFile: /etc/kube-secret-gateway-agent/reporting.password
+    targets:
+      - env:
+          PGUSER: username
+          PGPASSWORD: password
+        path: /opt/reporting/.env
+        owner: "1000"
+        group: "1001"
+        mode: "0640"
+      - keys: [tls.crt, tls.key]
+        path: /etc/haproxy/certs/site.pem
+        group: `+group.Name+`
+      - key: tls.key
+        path: /etc/ssl/private/tls.key
+`)
+	targets := cfg.Exposures[0].Targets
+	env := targets[0]
+	if env.Key != "" || env.Keys != nil || len(env.Env) != 2 {
+		t.Fatalf("env target = %+v", env)
+	}
+	// Variables are sorted by name, whatever the YAML order.
+	if env.Env[0] != (config.EnvVar{Name: "PGPASSWORD", Key: "password"}) || env.Env[1] != (config.EnvVar{Name: "PGUSER", Key: "username"}) {
+		t.Fatalf("env = %+v", env.Env)
+	}
+	if env.UID != 1000 || env.GID != 1001 || env.Mode != 0o640 || !env.OwnershipSet() {
+		t.Fatalf("env ownership = %d:%d %o", env.UID, env.GID, env.Mode)
+	}
+	if got := strings.Join(env.SourceKeys(), ","); got != "password,username" {
+		t.Fatalf("env source keys = %s", got)
+	}
+
+	bundle := targets[1]
+	if strings.Join(bundle.Keys, ",") != "tls.crt,tls.key" || bundle.Key != "" {
+		t.Fatalf("bundle target = %+v", bundle)
+	}
+	if bundle.UID != -1 || bundle.GID != os.Getgid() {
+		t.Fatalf("bundle ownership = %d:%d, want -1:%d (group %s by name)", bundle.UID, bundle.GID, os.Getgid(), group.Name)
+	}
+
+	// The same key may be installed by more than one target.
+	single := targets[2]
+	if single.Key != "tls.key" || single.UID != -1 || single.GID != -1 || single.OwnershipSet() {
+		t.Fatalf("single target = %+v", single)
+	}
+}
+
 func TestInvalidConfigurations(t *testing.T) {
 	tests := []struct {
 		name string
@@ -163,7 +231,19 @@ func TestInvalidConfigurations(t *testing.T) {
 		{"no targets", strings.Replace(minimal, "    targets:\n      - key: tls.crt\n        path: /etc/ssl/nginx/tls.crt\n      - key: tls.key\n        path: /etc/ssl/nginx/tls.key\n", "", 1), "at least one target"},
 		{"empty key", strings.Replace(minimal, "key: tls.crt", "key: \"\"", 1), "key: required"},
 		{"bad key", strings.Replace(minimal, "key: tls.crt", "key: tls/crt", 1), "not a valid Secret key"},
-		{"duplicate key", strings.Replace(minimal, "key: tls.key", "key: tls.crt", 1), "duplicate key"},
+		{"plain http", strings.Replace(minimal, "https://", "http://", 1), "plain HTTP"},
+		{"key and keys", strings.Replace(minimal, "      - key: tls.crt\n", "      - key: tls.crt\n        keys: [tls.key]\n", 1), "set only one of key, keys and env"},
+		{"key and env", strings.Replace(minimal, "      - key: tls.crt\n", "      - key: tls.crt\n        env: {A: tls.key}\n", 1), "set only one of key, keys and env"},
+		{"empty keys", strings.Replace(minimal, "key: tls.crt", "keys: []", 1), "list at least one key"},
+		{"bad key in keys", strings.Replace(minimal, "key: tls.crt", "keys: [tls.crt, tls/key]", 1), "keys[1]: \"tls/key\" is not a valid Secret key"},
+		{"duplicate key in keys", strings.Replace(minimal, "key: tls.crt", "keys: [tls.crt, tls.crt]", 1), "duplicate key"},
+		{"empty env", strings.Replace(minimal, "key: tls.crt", "env: {}", 1), "map at least one variable"},
+		{"bad env name", strings.Replace(minimal, "key: tls.crt", "env: {1PASSWORD: password}", 1), "not a valid environment variable name"},
+		{"bad env key", strings.Replace(minimal, "key: tls.crt", "env: {PASSWORD: pass/word}", 1), "env.PASSWORD: \"pass/word\" is not a valid Secret key"},
+		{"unknown owner", strings.Replace(minimal, "        path: /etc/ssl/nginx/tls.crt", "        path: /etc/ssl/nginx/tls.crt\n        owner: no-such-user-ksg", 1), "owner: \"no-such-user-ksg\" is not in /etc/passwd"},
+		{"unknown group", strings.Replace(minimal, "        path: /etc/ssl/nginx/tls.crt", "        path: /etc/ssl/nginx/tls.crt\n        group: no-such-group-ksg", 1), "group: \"no-such-group-ksg\" is not in /etc/group"},
+		{"owner out of range", strings.Replace(minimal, "        path: /etc/ssl/nginx/tls.crt", "        path: /etc/ssl/nginx/tls.crt\n        owner: \"4294967295\"", 1), "numeric ID 4294967295 is larger than 2147483647"},
+		{"negative owner", strings.Replace(minimal, "        path: /etc/ssl/nginx/tls.crt", "        path: /etc/ssl/nginx/tls.crt\n        owner: \"-1\"", 1), "is not in /etc/passwd"},
 		{"relative path", strings.Replace(minimal, "/etc/ssl/nginx/tls.crt", "tls.crt", 1), "must be absolute"},
 		{"directory path", strings.Replace(minimal, "/etc/ssl/nginx/tls.crt", "/etc/ssl/nginx/", 1), "must name a file"},
 		{"duplicate path", strings.Replace(minimal, "/etc/ssl/nginx/tls.key", "/etc/ssl/nginx/tls.crt", 1), "already installed by"},

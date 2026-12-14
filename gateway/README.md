@@ -30,7 +30,8 @@ Kubernetes Secret --watch--> ksg --> /exposures/{name}
 
 Secret changes arrive through Kubernetes watches. Periodic reconciliation
 catches missed events, and the last known state remains available during a
-temporary Kubernetes API outage.
+temporary Kubernetes API outage. If Kubernetes instead denies ksg access to a
+Secret, ksg stops serving it.
 
 ## Configuration
 
@@ -66,8 +67,14 @@ In this example:
 - `my-cert` is the public exposure name.
 - `tls.crt` and `tls.key` are the only values returned.
 - The client must arrive from the configured network.
-- The `my-cert-fetcher` Secret supplies non-empty `username` and
-  `password` values for Basic Auth.
+- The `my-cert-fetcher` Secret supplies the Basic Auth `username` and
+  `password`. The password must be at least 16 bytes:
+
+  ```sh
+  kubectl -n kube-secret-gateway create secret generic my-cert-fetcher \
+    --from-literal=username=fetcher \
+    --from-literal=password="$(openssl rand -base64 32)"
+  ```
 
 Every exposure must list at least one key. If a configured key is absent, the
 entire exposure is unavailable; ksg never returns a partial snapshot.
@@ -118,11 +125,13 @@ Kubernetes example with:
 
 - a ksg Deployment and ClusterIP Service;
 - a ServiceAccount with exact-name Secret RBAC;
+- a NetworkPolicy that admits only the ingress controller and Prometheus;
 - readiness and liveness probes;
 - an inline ConfigMap containing the ksg configuration.
 
-Choose a published image version and replace the example client CIDR before
-applying it. Production deployments should pin the image by digest.
+Choose a published image version, and replace the example client CIDR and
+the NetworkPolicy's namespaces before applying it. Production deployments
+should pin the image by digest.
 
 ```sh
 kubectl apply -f gateway/examples/kubernetes.yaml

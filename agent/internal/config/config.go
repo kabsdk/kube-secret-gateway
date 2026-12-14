@@ -7,11 +7,15 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
+	"math"
 	"net"
 	"net/url"
 	"os"
+	"os/user"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -58,6 +62,8 @@ type Gateway struct {
 	URL     *url.URL
 	CAFile  string
 	Timeout time.Duration
+	// AllowHTTP permits a plain http:// URL, which is refused by default.
+	AllowHTTP bool
 }
 
 // Metrics configures the Prometheus listener used in continuous mode.
@@ -94,12 +100,49 @@ type Exposure struct {
 	Targets         []Target
 }
 
-// Target is one exposure key and its absolute local destination.
+// Target is one local file and what to write into it. Exactly one of Key,
+// Keys and Env is set.
 type Target struct {
-	Key  string
+	// Key installs one value exactly as served.
+	Key string
+	// Keys installs several values concatenated in order, such as a
+	// certificate followed by its private key for HAProxy.
+	Keys []string
+	// Env installs NAME='value' lines, sorted by name.
+	Env []EnvVar
+
 	Path string
 	Mode fs.FileMode
+	// UID and GID own the installed file. -1 leaves that part of the
+	// ownership to the agent's own user and group.
+	UID, GID int
 }
+
+// EnvVar is one line of an env target: the variable Name set to the value of
+// exposure key Key.
+type EnvVar struct {
+	Name string
+	Key  string
+}
+
+// SourceKeys lists the exposure keys the target reads, in order.
+func (t Target) SourceKeys() []string {
+	switch {
+	case t.Env != nil:
+		keys := make([]string, len(t.Env))
+		for i, v := range t.Env {
+			keys[i] = v.Key
+		}
+		return keys
+	case t.Keys != nil:
+		return t.Keys
+	default:
+		return []string{t.Key}
+	}
+}
+
+// OwnershipSet reports whether the target sets an owner or a group.
+func (t Target) OwnershipSet() bool { return t.UID >= 0 || t.GID >= 0 }
 
 // Load reads and validates the configuration file at path.
 func Load(path string) (*Config, error) {
@@ -139,9 +182,10 @@ type document struct {
 }
 
 type gatewayDoc struct {
-	URL     string `yaml:"url"`
-	CAFile  string `yaml:"caFile"`
-	Timeout string `yaml:"timeout"`
+	URL       string `yaml:"url"`
+	CAFile    string `yaml:"caFile"`
+	Timeout   string `yaml:"timeout"`
+	AllowHTTP bool   `yaml:"allowHTTP"`
 }
 
 type metricsDoc struct {
@@ -162,9 +206,13 @@ type authDoc struct {
 }
 
 type targetDoc struct {
-	Key  string `yaml:"key"`
-	Path string `yaml:"path"`
-	Mode string `yaml:"mode"`
+	Key   string            `yaml:"key"`
+	Keys  []string          `yaml:"keys"`
+	Env   map[string]string `yaml:"env"`
+	Path  string            `yaml:"path"`
+	Mode  string            `yaml:"mode"`
+	Owner string            `yaml:"owner"`
+	Group string            `yaml:"group"`
 }
 
 const dns1123LabelPattern = `[a-z0-9]([-a-z0-9]*[a-z0-9])?`
@@ -172,6 +220,7 @@ const dns1123LabelPattern = `[a-z0-9]([-a-z0-9]*[a-z0-9])?`
 var (
 	nameRE = regexp.MustCompile(`^` + dns1123LabelPattern + `(\.` + dns1123LabelPattern + `)*$`)
 	keyRE  = regexp.MustCompile(`^[-._a-zA-Z0-9]+$`)
+	envRE  = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 )
 
 func (d *document) resolve() (*Config, error) {
@@ -193,11 +242,15 @@ func (d *document) resolve() (*Config, error) {
 			add("gateway.url %q: no host", d.Gateway.URL)
 		case u.RawQuery != "" || u.Fragment != "" || u.User != nil:
 			add("gateway.url %q: must not carry credentials, a query or a fragment", d.Gateway.URL)
+		case u.Scheme == "http" && !d.Gateway.AllowHTTP:
+			add("gateway.url %q: plain HTTP sends the password and the Secret values unencrypted; "+
+				"use https, or set gateway.allowHTTP: true if the network is already encrypted", d.Gateway.URL)
 		default:
 			u.Path = strings.TrimSuffix(u.Path, "/")
 			cfg.Gateway.URL = u
 		}
 	}
+	cfg.Gateway.AllowHTTP = d.Gateway.AllowHTTP
 	cfg.Gateway.CAFile = d.Gateway.CAFile
 	cfg.Gateway.Timeout = DefaultTimeout
 	if d.Gateway.Timeout != "" {
@@ -275,22 +328,10 @@ func (d *document) resolve() (*Config, error) {
 		if len(raw.Targets) == 0 {
 			add("%s.targets: at least one target is required", where)
 		}
-		seenKey := make(map[string]int, len(raw.Targets))
 		for j, target := range raw.Targets {
 			targetWhere := fmt.Sprintf("%s.targets[%d]", where, j)
-			t := Target{Key: target.Key, Mode: DefaultFileMode}
-			switch {
-			case target.Key == "":
-				add("%s.key: required", targetWhere)
-			case !keyRE.MatchString(target.Key):
-				add("%s.key: %q is not a valid Secret key", targetWhere, target.Key)
-			default:
-				if first, dup := seenKey[target.Key]; dup {
-					add("%s.key: duplicate key %q (already used by %s.targets[%d])", targetWhere, target.Key, where, first)
-				} else {
-					seenKey[target.Key] = j
-				}
-			}
+			t := Target{Mode: DefaultFileMode, UID: -1, GID: -1}
+			resolveContent(&t, target, targetWhere, add)
 			switch {
 			case target.Path == "":
 				add("%s.path: required", targetWhere)
@@ -317,6 +358,16 @@ func (d *document) resolve() (*Config, error) {
 					t.Mode = fs.FileMode(mode)
 				}
 			}
+			if id, err := resolveID(target.Owner, lookupUID, "/etc/passwd"); err != nil {
+				add("%s.owner: %v", targetWhere, err)
+			} else {
+				t.UID = id
+			}
+			if id, err := resolveID(target.Group, lookupGID, "/etc/group"); err != nil {
+				add("%s.group: %v", targetWhere, err)
+			} else {
+				t.GID = id
+			}
 			e.Targets = append(e.Targets, t)
 		}
 		cfg.Exposures = append(cfg.Exposures, e)
@@ -326,6 +377,100 @@ func (d *document) resolve() (*Config, error) {
 		return nil, &Error{Problems: problems}
 	}
 	return cfg, nil
+}
+
+// resolveContent sets what a target writes: exactly one of key, keys and env.
+func resolveContent(t *Target, doc targetDoc, where string, add func(string, ...any)) {
+	set := 0
+	for _, isSet := range []bool{doc.Key != "", doc.Keys != nil, doc.Env != nil} {
+		if isSet {
+			set++
+		}
+	}
+	validKey := func(field, key string) bool {
+		if !keyRE.MatchString(key) {
+			add("%s.%s: %q is not a valid Secret key", where, field, key)
+			return false
+		}
+		return true
+	}
+	switch {
+	case set == 0:
+		add("%s.key: required (or set keys or env instead)", where)
+	case set > 1:
+		add("%s: set only one of key, keys and env", where)
+	case doc.Key != "":
+		if validKey("key", doc.Key) {
+			t.Key = doc.Key
+		}
+	case doc.Keys != nil:
+		if len(doc.Keys) == 0 {
+			add("%s.keys: list at least one key", where)
+		}
+		for i, key := range doc.Keys {
+			field := fmt.Sprintf("keys[%d]", i)
+			switch {
+			case !validKey(field, key):
+			case slices.Index(doc.Keys, key) != i:
+				add("%s.%s: duplicate key %q", where, field, key)
+			}
+		}
+		t.Keys = slices.Clone(doc.Keys)
+	default:
+		if len(doc.Env) == 0 {
+			add("%s.env: map at least one variable to a key", where)
+		}
+		for _, name := range slices.Sorted(maps.Keys(doc.Env)) {
+			key := doc.Env[name]
+			if !envRE.MatchString(name) {
+				add("%s.env: %q is not a valid environment variable name", where, name)
+			}
+			validKey("env."+name, key)
+			t.Env = append(t.Env, EnvVar{Name: name, Key: key})
+		}
+	}
+}
+
+// resolveID turns an owner or group into a numeric ID: -1 if spec is empty,
+// the number itself if it is numeric, and otherwise the ID that lookup finds
+// for the name.
+func resolveID(spec string, lookup func(string) (string, error), file string) (int, error) {
+	if spec == "" {
+		return -1, nil
+	}
+	if id, err := strconv.ParseUint(spec, 10, 64); err == nil {
+		if id > math.MaxInt32 {
+			return 0, fmt.Errorf("numeric ID %s is larger than %d", spec, math.MaxInt32)
+		}
+		return int(id), nil
+	}
+	found, err := lookup(spec)
+	if err != nil {
+		// Static builds read only /etc/passwd and /etc/group, so names that
+		// come from LDAP or another directory service are not found.
+		return 0, fmt.Errorf("%q is not in %s; use the numeric ID instead", spec, file)
+	}
+	id, err := strconv.ParseUint(found, 10, 31)
+	if err != nil {
+		return 0, fmt.Errorf("%q has non-numeric ID %q", spec, found)
+	}
+	return int(id), nil
+}
+
+func lookupUID(name string) (string, error) {
+	u, err := user.Lookup(name)
+	if err != nil {
+		return "", err
+	}
+	return u.Uid, nil
+}
+
+func lookupGID(name string) (string, error) {
+	g, err := user.LookupGroup(name)
+	if err != nil {
+		return "", err
+	}
+	return g.Gid, nil
 }
 
 func validateListenAddress(addr string) error {

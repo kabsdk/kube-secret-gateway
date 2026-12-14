@@ -127,6 +127,37 @@ spec:
           configMap:
             name: kube-secret-gateway
 ---
+# Only the ingress controller may reach the delivery port, and only Prometheus
+# the operations port. Without this, any pod in the cluster can call ksg
+# directly and, if its address is in server.trustedProxies, claim any client
+# address in X-Forwarded-For. Replace the namespace names with your own. When
+# a LoadBalancer Service sends clients straight to ksg instead, allow their
+# networks with an ipBlock for each allowedCidrs entry. Kubelet probes are
+# allowed regardless.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: kube-secret-gateway
+  namespace: kube-secret-gateway
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: kube-secret-gateway
+  policyTypes: ["Ingress"]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: traefik
+      ports:
+        - port: http
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: monitoring
+      ports:
+        - port: metrics
+---
 apiVersion: v1
 kind: Service
 metadata:

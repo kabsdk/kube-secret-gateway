@@ -2,6 +2,53 @@
 
 ## [Unreleased]
 
+### Breaking
+
+- ksg refuses an authentication Secret whose `password` is shorter than 16
+  bytes. The exposure answers `503` with reason `auth_secret_malformed`, and
+  the request log names the rule in a new `detail` field. A short
+  `metrics.auth` password stops ksg at startup.
+- ksg-agent refuses an `http://` `gateway.url` unless `gateway.allowHTTP: true`
+  is set.
+- ksg-agent no longer follows redirects. It reports them as errors, because
+  following one resent the credentials, possibly over plain HTTP.
+- ksg-agent's `{exposure}.etag` state file now also records the target
+  configuration. After upgrading, every exposure is installed and its
+  `onChangeCommand` run once.
+
+### Added
+
+- ksg-agent targets accept `owner` and `group`, as names or numeric IDs. They
+  are applied before the file is renamed into place and are checked before
+  every poll like the mode.
+- ksg-agent targets can write several keys concatenated (`keys`), such as a
+  certificate and key for HAProxy, or an environment file (`env`) of
+  `NAME='value'` lines. Values that an env file cannot hold unambiguously are
+  refused, not escaped.
+- ksg-agent warns when a password file ends with a line break, at startup and
+  on a `401`.
+- Releases attach a signed build provenance attestation for the agent
+  binaries.
+- The example manifest includes a NetworkPolicy.
+
+### Changed
+
+- The same key may now be installed by several agent targets.
+- The one-shot systemd unit example has the same hardening as the
+  long-running one.
+- Rewrote the README to state what ksg is and is not, and when to choose a
+  vault instead.
+
+### Fixed
+
+- ksg-agent installs changed targets after a restart. Previously, a new key
+  or a removed owner was not written until the Secret itself next changed.
+- ksg stops serving a Secret when the Kubernetes API answers `401` or `403`.
+  Previously, revoking ksg's RBAC left cached values being served until the
+  pod restarted.
+- The ETag documentation no longer claims that a Secret's UID is known only to
+  those who can read the Secret.
+
 ## [v0.2.1] - 2026-10-18
 
 ### Changed

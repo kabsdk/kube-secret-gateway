@@ -90,7 +90,7 @@ func run(parent context.Context, args []string, stderr io.Writer) int {
 	// Credentials are checked once at startup so that a typo in a path fails
 	// immediately rather than at the first fetch, which may be hours away.
 	// The values are discarded; each fetch reads them again.
-	if err := checkCredentials(cfg); err != nil {
+	if err := checkCredentials(cfg, log); err != nil {
 		fmt.Fprintln(stderr, err)
 		return 2
 	}
@@ -218,11 +218,18 @@ func selectExposures(cfg *config.Config, only string) error {
 }
 
 // checkCredentials resolves every exposure's credentials and throws them away.
-func checkCredentials(cfg *config.Config) error {
+// A password ending in a line break is sent exactly as stored, which is
+// usually a mistake made with echo, so it is pointed out but not refused.
+func checkCredentials(cfg *config.Config, log *slog.Logger) error {
 	var errs []error
 	for _, e := range cfg.Exposures {
-		if _, _, err := e.Auth.Resolve(e.Name); err != nil {
+		_, password, err := e.Auth.Resolve(e.Name)
+		switch {
+		case err != nil:
 			errs = append(errs, err)
+		case strings.HasSuffix(password, "\n"):
+			log.Warn("passwordFile ends with a line break, which is sent as part of the password; "+
+				"write it with printf '%s' if ksg answers 401", "exposure", e.Name, "password_file", e.Auth.PasswordFile)
 		}
 	}
 	return errors.Join(errs...)

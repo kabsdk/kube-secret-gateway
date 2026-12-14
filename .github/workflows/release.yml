@@ -22,6 +22,9 @@ jobs:
     permissions:
       contents: write
       packages: write
+      # Signing the agent binaries' provenance attestation.
+      id-token: write
+      attestations: write
 
     steps:
       - name: Check out source
@@ -89,6 +92,14 @@ jobs:
       - name: Verify release checksums
         working-directory: agent/dist
         run: sha256sum --check SHA256SUMS
+
+      # The agent usually runs as root on the hosts that install it. A signed
+      # provenance attestation proves that a binary was built by this workflow
+      # from this tag, which SHA256SUMS from the same release page cannot.
+      - name: Attest agent build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4
+        with:
+          subject-checksums: agent/dist/SHA256SUMS
 
       - name: Log in to GitHub Container Registry
         uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
