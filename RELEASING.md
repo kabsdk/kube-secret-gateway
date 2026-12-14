@@ -57,7 +57,8 @@ The release workflow validates the tag, reruns all checks, and publishes:
 - `ghcr.io/kabsdk/kube-secret-gateway:latest` for a stable release;
 - `kube-secret-gateway-agent-vX.Y.Z-linux-amd64`;
 - `kube-secret-gateway-agent-vX.Y.Z-linux-arm64`; and
-- `SHA256SUMS` alongside automatically generated release notes.
+- `SHA256SUMS` alongside automatically generated release notes; and
+- a signed build provenance attestation for both agent binaries.
 
 Prereleases publish their exact image tag and GitHub release assets but do not
 update `latest`.
@@ -71,6 +72,9 @@ Check the release page and inspect the multi-platform image:
 version=v0.2.0
 gh release view "$version"
 docker buildx imagetools inspect "ghcr.io/kabsdk/kube-secret-gateway:$version"
+gh release download "$version" --pattern 'kube-secret-gateway-agent-*' --dir /tmp/ksg-release
+gh attestation verify /tmp/ksg-release/kube-secret-gateway-agent-"$version"-linux-amd64 \
+  --repo kabsdk/kube-secret-gateway
 ```
 
 Deployments should pin an exact version or image digest. The Ansible role
