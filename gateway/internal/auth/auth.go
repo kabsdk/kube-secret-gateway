@@ -20,11 +20,19 @@ const (
 	PasswordKey = "password"
 )
 
+// MinPasswordLength is the shortest password accepted, in bytes. The delivery
+// endpoint has no rate limit: a generated password of this length makes online
+// guessing pointless, which a rate limit could only approximate.
+const MinPasswordLength = 16
+
 var (
 	// ErrMissingUsername means the Secret lacks a non-empty "username" key.
 	ErrMissingUsername = errors.New(`authentication Secret has no non-empty "username" key`)
 	// ErrMissingPassword means the Secret lacks a non-empty "password" key.
 	ErrMissingPassword = errors.New(`authentication Secret has no non-empty "password" key`)
+	// ErrShortPassword means the "password" key is shorter than
+	// MinPasswordLength bytes.
+	ErrShortPassword = errors.New(`authentication Secret "password" is shorter than 16 bytes`)
 )
 
 // Basic verifies HTTP Basic credentials. It holds only SHA-256 digests of the
@@ -36,7 +44,8 @@ type Basic struct {
 }
 
 // NewBasic reads the expected credentials from Secret data. Empty values are
-// treated as missing so that an empty password can never be accepted.
+// treated as missing so that an empty password can never be accepted, and a
+// password shorter than MinPasswordLength is refused.
 func NewBasic(data map[string][]byte) (*Basic, error) {
 	username, password := data[UsernameKey], data[PasswordKey]
 	if len(username) == 0 {
@@ -44,6 +53,9 @@ func NewBasic(data map[string][]byte) (*Basic, error) {
 	}
 	if len(password) == 0 {
 		return nil, ErrMissingPassword
+	}
+	if len(password) < MinPasswordLength {
+		return nil, ErrShortPassword
 	}
 	return &Basic{username: sha256.Sum256(username), password: sha256.Sum256(password)}, nil
 }

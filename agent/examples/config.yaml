@@ -25,3 +25,20 @@ exposures:
         mode: "0644"
       - key: tls.key
         path: /etc/ssl/nginx/tls.key
+      # Other target formats and options:
+      #
+      # Certificate and key in one file, as HAProxy expects:
+      # - keys: [tls.crt, tls.key]
+      #   path: /etc/haproxy/certs/example.pem
+      #
+      # Readable by a non-root service through its group:
+      # - key: tls.key
+      #   path: /etc/haproxy/tls.key
+      #   group: haproxy
+      #   mode: "0640"
+      #
+      # An .env file for docker compose, systemd or a shell:
+      # - env:
+      #     POSTGRES_USER: username
+      #     POSTGRES_PASSWORD: password
+      #   path: /opt/reporting/.env

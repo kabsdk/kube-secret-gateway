@@ -15,6 +15,8 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"strconv"
+	"strings"
 	"time"
 
 	"kube-secret-gateway-agent/internal/config"
@@ -28,6 +30,9 @@ const MaxExposureBytes = 8 << 20
 // ErrNotModified reports that the gateway answered 304: the exposure is
 // byte-for-byte what the ETag described, and nothing needs to be installed.
 var ErrNotModified = errors.New("exposure not modified")
+
+// ErrUnauthorized reports that the gateway answered 401.
+var ErrUnauthorized = errors.New("the username or password is wrong")
 
 // Client fetches exposures. It is safe for concurrent use.
 type Client struct {
@@ -55,8 +60,15 @@ func New(g config.Gateway, version string) (*Client, error) {
 		transport.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS12}
 	}
 	return &Client{
-		base:    g.URL,
-		http:    &http.Client{Transport: transport, Timeout: g.Timeout},
+		base: g.URL,
+		http: &http.Client{
+			Transport: transport,
+			Timeout:   g.Timeout,
+			// ksg never redirects. Following a redirect would send the
+			// credentials again, possibly over plain HTTP, so the redirect
+			// response is returned and reported instead.
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		},
 		version: version,
 	}, nil
 }
@@ -130,7 +142,7 @@ func (c *Client) Fetch(ctx context.Context, exposure, etag, username, password s
 func statusError(exposure string, resp *http.Response) error {
 	switch resp.StatusCode {
 	case http.StatusUnauthorized:
-		return fmt.Errorf("exposure %q: 401: the username or password is wrong", exposure)
+		return fmt.Errorf("exposure %q: 401: %w", exposure, ErrUnauthorized)
 	case http.StatusNotFound:
 		return fmt.Errorf("exposure %q: 404: either the exposure is not configured on the gateway, "+
 			"or this client's address is outside its allowedCidrs", exposure)
@@ -140,9 +152,40 @@ func statusError(exposure string, resp *http.Response) error {
 			"check the gateway's logs and metrics", exposure)
 	case http.StatusMethodNotAllowed:
 		return fmt.Errorf("exposure %q: 405: the URL is not a kube-secret-gateway exposure endpoint", exposure)
-	default:
-		return fmt.Errorf("exposure %q: unexpected status %s", exposure, resp.Status)
 	}
+	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+		return fmt.Errorf("exposure %q: %s: refused to follow a redirect to %s; ksg never redirects, "+
+			"so gateway.url probably names the wrong scheme, host or path", exposure, resp.Status, location(resp))
+	}
+	return fmt.Errorf("exposure %q: unexpected status %s", exposure, resp.Status)
+}
+
+// location renders a redirect target for an error message, without the
+// credentials, query or fragment it might carry, which can hold tokens.
+func location(resp *http.Response) string {
+	target := resp.Header.Get("Location")
+	if target == "" {
+		return "an unspecified location"
+	}
+	var u *url.URL
+	var err error
+	if resp.Request != nil && resp.Request.URL != nil {
+		u, err = resp.Request.URL.Parse(target)
+	} else {
+		u, err = url.Parse(target)
+	}
+	if err != nil {
+		return "an unparseable location"
+	}
+	u.RawQuery, u.Fragment = "", ""
+	return strconv.Quote(truncate(u.Redacted(), 256))
+}
+
+func truncate(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	return strings.ToValidUTF8(s[:n], "") + "..."
 }
 
 // Timeout reports the per-request timeout, for logging at startup.

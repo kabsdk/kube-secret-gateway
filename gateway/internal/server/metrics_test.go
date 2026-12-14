@@ -97,13 +97,13 @@ func TestMetricsAuthentication(t *testing.T) {
 	}
 
 	// Authentication Secret missing, then malformed: operational failure.
-	expectStatus(t, f.do(http.MethodGet, "/metrics", withAuth("prometheus", "scrape-pass")), http.StatusServiceUnavailable)
+	expectStatus(t, f.do(http.MethodGet, "/metrics", withAuth("prometheus", "scrape-password-0001")), http.StatusServiceUnavailable)
 	probesOpen()
 	f.source.set(scrapeRef, map[string][]byte{"username": []byte("prometheus")})
-	expectStatus(t, f.do(http.MethodGet, "/metrics", withAuth("prometheus", "scrape-pass")), http.StatusServiceUnavailable)
+	expectStatus(t, f.do(http.MethodGet, "/metrics", withAuth("prometheus", "scrape-password-0001")), http.StatusServiceUnavailable)
 
-	f.source.set(scrapeRef, credentials("prometheus", "scrape-pass"))
-	for _, opt := range []reqOption{func(*http.Request) {}, withAuth("prometheus", "wrong"), withAuth("someone", "scrape-pass")} {
+	f.source.set(scrapeRef, credentials("prometheus", "scrape-password-0001"))
+	for _, opt := range []reqOption{func(*http.Request) {}, withAuth("prometheus", "wrong"), withAuth("someone", "scrape-password-0001")} {
 		rec := f.do(http.MethodGet, "/metrics", opt)
 		expectStatus(t, rec, http.StatusUnauthorized)
 		if rec.Header().Get("WWW-Authenticate") != `Basic realm="kube-secret-gateway"` {
@@ -113,7 +113,7 @@ func TestMetricsAuthentication(t *testing.T) {
 			t.Fatal("metrics served without valid credentials")
 		}
 	}
-	rec := f.do(http.MethodGet, "/metrics", withAuth("prometheus", "scrape-pass"))
+	rec := f.do(http.MethodGet, "/metrics", withAuth("prometheus", "scrape-password-0001"))
 	expectStatus(t, rec, http.StatusOK)
 	if !strings.Contains(rec.Body.String(), "kube_secret_gateway_stub") {
 		t.Fatal("metrics not served with valid credentials")
@@ -121,11 +121,11 @@ func TestMetricsAuthentication(t *testing.T) {
 	probesOpen()
 
 	// Rotation takes effect with the next request.
-	f.source.set(scrapeRef, credentials("prometheus", "rotated-pass"))
-	expectStatus(t, f.do(http.MethodGet, "/metrics", withAuth("prometheus", "scrape-pass")), http.StatusUnauthorized)
-	expectStatus(t, f.do(http.MethodGet, "/metrics", withAuth("prometheus", "rotated-pass")), http.StatusOK)
+	f.source.set(scrapeRef, credentials("prometheus", "rotated-password-0001"))
+	expectStatus(t, f.do(http.MethodGet, "/metrics", withAuth("prometheus", "scrape-password-0001")), http.StatusUnauthorized)
+	expectStatus(t, f.do(http.MethodGet, "/metrics", withAuth("prometheus", "rotated-password-0001")), http.StatusOK)
 
-	for _, leaked := range []string{"scrape-pass", "rotated-pass", "Basic "} {
+	for _, leaked := range []string{"scrape-password-0001", "rotated-password-0001", "Basic "} {
 		if strings.Contains(f.logs.String(), leaked) {
 			t.Fatalf("logs contain %q", leaked)
 		}

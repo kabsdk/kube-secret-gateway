@@ -1,8 +1,9 @@
 # kube-secret-gateway-agent
 
 ksg-agent is the host-side component of the Kube Secret Gateway stack. It
-fetches exposures from ksg, installs selected values as local files, and can
-reload a service or run an arbitrary command after those files change.
+fetches exposures from ksg, installs selected values as local files with the
+owner, group and mode you configure, and can reload a service or run an
+arbitrary command after those files change.
 
 ```text
 Kubernetes Secret -> Exposure -> Local targets
@@ -23,8 +24,10 @@ For each configured exposure, ksg-agent:
 
 1. Polls `GET /exposures/{name}` using the exposure's Basic Auth credentials.
 2. Sends the last completed ETag so unchanged polling returns `304 Not Modified` without transferring values.
-3. Validates that every target key exists before changing any files.
-4. Writes and flushes temporary files, then atomically replaces each target.
+3. Checks that every key the targets need is present and renders every file
+   before changing any of them.
+4. Writes and flushes temporary files, gives them their owner, group and mode,
+   then atomically replaces each target.
 5. Updates the exposure stamp and optionally runs `onChangeCommand`.
 6. Records the new ETag only after the entire synchronization succeeds.
 
@@ -35,7 +38,7 @@ checksums, and install it. For example, on Linux AMD64:
 
 ```sh
 # Example release; replace this with the version you want to install.
-version=v0.2.0
+version=v0.3.0
 asset="kube-secret-gateway-agent-${version}-linux-amd64"
 base="https://github.com/kabsdk/kube-secret-gateway/releases/download/${version}"
 
@@ -43,6 +46,14 @@ curl --fail --location --remote-name "${base}/${asset}"
 curl --fail --location --remote-name "${base}/SHA256SUMS"
 grep " ${asset}$" SHA256SUMS | sha256sum --check
 sudo install -m 0755 "$asset" /usr/local/bin/kube-secret-gateway-agent
+```
+
+The checksum only proves that the download matches the release page.
+Releases from v0.3.0 on also carry a signed build provenance attestation,
+which proves the binary was built by this repository's release workflow:
+
+```sh
+gh attestation verify "$asset" --repo kabsdk/kube-secret-gateway
 ```
 
 ARM64 hosts use the corresponding `linux-arm64` asset.
@@ -94,24 +105,36 @@ exposures:
         mode: "0644"
       - key: tls.key
         path: /etc/ssl/nginx/tls.key
+        group: www-data
+        mode: "0640"
     onChangeCommand: [systemctl, reload, nginx]
 ```
 
-Configuration is read at startup. Restart ksg-agent after changing it.
+Configuration is read at startup. Restart ksg-agent after changing it. A
+changed target, such as a new `env` variable or a removed `owner`, is
+installed at the next poll even if the Secret has not changed.
 Password files are read before every request and can be rotated without a
 restart.
 
 ### ksg connection
 
-| Field     | Required | Meaning                                                               |
-| --------- | -------- | --------------------------------------------------------------------- |
-| `url`     | yes      | Base URL of ksg's delivery listener. A path prefix is allowed.        |
-| `caFile`  | no       | PEM CA used instead of the system trust store.                        |
-| `timeout` | no       | Request timeout from `1s` to `10m`; default `30s`.                    |
+| Field       | Required | Meaning                                                               |
+| ----------- | -------- | --------------------------------------------------------------------- |
+| `url`       | yes      | Base URL of ksg's delivery listener. A path prefix is allowed.        |
+| `caFile`    | no       | PEM CA used instead of the system trust store.                        |
+| `timeout`   | no       | Request timeout from `1s` to `10m`; default `30s`.                    |
+| `allowHTTP` | no       | Accept an `http://` URL. Default `false`.                              |
 
-Use HTTPS whenever the connection leaves an already encrypted, trusted
-network. When `caFile` is set, it replaces rather than extends the system
-trust store.
+An `http://` URL is refused unless `allowHTTP: true` is set, because plain
+HTTP sends the password and the Secret values unencrypted. Set it only when
+the connection never leaves an already encrypted, trusted network.
+
+When `caFile` is set, it replaces rather than extends the system trust store.
+It is read at startup, so restart ksg-agent after replacing it.
+
+ksg never redirects, so ksg-agent never follows a redirect: following one
+would send the credentials again, possibly to another scheme or host. A
+redirect is reported as an error that names its target.
 
 ### Metrics listener
 
@@ -142,17 +165,91 @@ The password file is read immediately before each request. Credentials are
 never placed in URLs, command-line arguments, logs, metrics, or the
 environment.
 
+The file's contents are the password, byte for byte, including any trailing
+line break. `echo secret > file` therefore stores a password that ends in a
+newline. Write it with `printf '%s' "$password" > file` instead. ksg-agent
+warns at startup when a password file ends with a line break, and mentions it
+again if ksg answers `401`.
+
 ### Targets
 
-| Field  | Required | Meaning                                             |
-| ------ | -------- | --------------------------------------------------- |
-| `key`  | yes      | Key from the fetched exposure.                      |
-| `path` | yes      | Absolute destination filename.                      |
-| `mode` | no       | File mode written as an octal string; default `0600`. |
+| Field   | Required  | Meaning                                                              |
+| ------- | --------- | -------------------------------------------------------------------- |
+| `key`   | one of    | Write the value of this key exactly as served.                       |
+| `keys`  | one of    | Write the values of these keys concatenated in order.                |
+| `env`   | one of    | Write `NAME='value'` lines, mapping variable names to keys.          |
+| `path`  | yes       | Absolute destination filename.                                       |
+| `mode`  | no        | File mode written as an octal string; default `0600`.                |
+| `owner` | no        | User name or numeric UID; default the agent's own user.              |
+| `group` | no        | Group name or numeric GID; default the agent's own group.            |
 
-An exposure must have at least one target. Target keys must be unique within
-the exposure, and destination paths must be unique across the complete
-configuration. Paths are lexically normalized before this uniqueness check.
+Each target sets exactly one of `key`, `keys` and `env`. An exposure must have
+at least one target. Destination paths must be unique across the complete
+configuration; paths are lexically normalized before this check. The same
+key may be written by several targets.
+
+There is no template language. These three formats cover the common cases,
+and anything else belongs in your `onChangeCommand`.
+
+#### Concatenated values
+
+`keys` writes the values one after another, adding a newline after any value
+that does not already end with one, so PEM blocks never run together. This
+produces the combined certificate and key file HAProxy expects:
+
+```yaml
+targets:
+  - keys: [tls.crt, tls.key]
+    path: /etc/haproxy/certs/example.pem
+```
+
+#### Environment files
+
+`env` writes one `NAME='value'` line per variable, sorted by name:
+
+```yaml
+targets:
+  - env:
+      POSTGRES_USER: username
+      POSTGRES_PASSWORD: password
+    path: /opt/reporting/.env
+```
+
+Single-quoted values are read literally by Docker Compose (`.env` and
+`env_file`), systemd's `EnvironmentFile=` and POSIX shells, including `$`,
+spaces, `#` and double quotes. `docker run --env-file` is the exception: it
+keeps the quotes as part of the value.
+
+A value is refused, never escaped, when it contains a single quote, a
+backslash, a line break or NUL, or is not valid UTF-8. These parsers disagree
+about how to read such values. In that case the synchronization fails before
+any file changes, and the error names the key but never the value. Deliver
+such a value as its own file with `key:` instead; Compose and many images can
+read a secret from a file, for example through a `*_FILE` variable.
+
+#### Ownership
+
+`owner` and `group` are applied to the temporary file before it is renamed
+into place, so the service never sees the new file with the wrong owner. This
+is how a non-root service reads a private key without the key being
+world-readable:
+
+```yaml
+targets:
+  - key: tls.key
+    path: /etc/haproxy/tls.key
+    group: haproxy
+    mode: "0640"
+```
+
+Names are resolved at startup from `/etc/passwd` and `/etc/group`. Release
+binaries are static, so names that come only from LDAP or another directory
+service are not found. Use numeric IDs for those. Giving a file to another
+user needs root or `CAP_CHOWN`; without it, the synchronization fails and no
+file is changed.
+
+Like the mode, the owner and group are checked before every poll. If either
+was changed on disk, the complete exposure is installed again.
 
 `onChangeCommand` is executed directly without a shell. If it fails, the
 files remain installed and the exposure is retried at its next interval. The
@@ -212,18 +309,20 @@ output are never exposed.
 
 ## Update and failure behavior
 
-ksg-agent validates the complete response before touching any targets. It
-writes each value to a temporary file beside its destination, flushes it, and
-renames it over the destination. Each replacement is atomic, but the targets
+ksg-agent validates the complete response and renders every target before
+touching any of them. It writes each file to a temporary file beside its
+destination, flushes it, sets its owner, group and mode, and renames it over
+the destination. Each replacement is atomic, but the targets
 as a group are not a filesystem transaction.
 
 If a crash occurs between renames, the ETag has not yet been committed. The
 next run fetches the complete exposure and repairs every target. Reload
 commands and stamp watchers run only after all replacements finish.
 
-Fetch and validation errors leave installed files untouched. A reload failure
-leaves new files installed but does not commit the ETag, so the next interval
-reinstalls the targets and retries the reload. A missing upstream Secret does
+Fetch, validation and rendering errors leave installed files untouched. A
+failure to set a file's owner happens before any rename, so it also changes
+nothing. A reload failure leaves new files installed but does not commit the
+ETag, so the next interval reinstalls the targets and retries the reload. A missing upstream Secret does
 not delete files already installed on the host.
 
 ## Troubleshooting
@@ -237,7 +336,8 @@ journalctl -u kube-secret-gateway-agent
 
 | Status | What to check                                                                                                  |
 | ------ | -------------------------------------------------------------------------------------------------------------- |
-| `401`  | The exposure username or password is incorrect.                                                                |
+| `3xx`  | `gateway.url` has the wrong scheme, host or path; ksg never redirects, and ksg-agent does not follow redirects. |
+| `401`  | The exposure username or password is incorrect, or the password file ends with a line break.                   |
 | `404`  | The exposure name is wrong or the host is outside its `allowedCidrs`.                                         |
 | `503`  | A source or authentication Secret is missing or incomplete; check ksg logs and metrics.                       |
 
@@ -264,8 +364,8 @@ and `2` for invalid arguments, configuration, or credentials.
 ## Limitations
 
 - One exposure comes from one Kubernetes Secret.
-- ksg-agent sets file modes but not owner or group.
-- Configuration changes require a restart.
+- Setting another owner or group needs root or `CAP_CHOWN`.
+- Configuration changes require a restart. So does replacing `caFile`.
 - Metrics are available only in continuous mode. Monitor one-shot services
   through their exit status and systemd timer state.
 - ksg distributes values; it cannot revoke copies already delivered.

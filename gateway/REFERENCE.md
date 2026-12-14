@@ -58,8 +58,13 @@ Modified` with no body. Weak tags compare normally and `*` always matches.
 Conditional requests are served from memory and do not reach Kubernetes.
 
 Tags are HMAC-SHA256 values keyed by the Secret UID, rather than plain hashes,
-so an observer who sees response headers cannot test guesses for short secret
-values. `Cache-Control: no-store` tells intermediaries not to retain bodies.
+so an observer who sees only response headers cannot test guesses for short
+secret values. The UID is random but not secret: it appears in Events, owner
+references, audit logs and tools that show Secret metadata. Someone who has
+both a logged ETag and the UID can still test guesses offline, so keep
+exposed values long and random. Only clients that pass the network and
+authentication checks ever receive a tag. `Cache-Control: no-store` tells
+intermediaries not to retain bodies.
 
 ### Authentication and status behavior
 
@@ -99,14 +104,15 @@ A client that installs files should:
 
 1. Fetch the complete exposure through `/exposures/{name}`.
 2. Reuse an ETag only while the local files it represents still exist and
-   have the expected modes.
+   have the expected modes and ownership.
 3. Validate every required key before writing anything.
 4. Stage every file beside its destination, flush it, and then rename it into
    place. Each rename is atomic; a group of files is not a filesystem
    transaction.
 5. Store the new ETag last, after files and any reload command succeed, so a
    crash or reload failure causes the complete exposure to be installed again.
-6. Keep credentials out of URLs and command-line arguments.
+6. Keep credentials out of URLs and command-line arguments, and do not follow
+   redirects: ksg never sends one.
 7. Keep installed files on errors; `401`, `404`, and `503` are not revocation
    instructions.
 
@@ -179,10 +185,16 @@ A source Secret may have any Kubernetes Secret type and any keys. Values are
 served exactly as they appear in `data`; values supplied through `stringData`
 are stored there by Kubernetes as well.
 
-An authentication Secret must contain non-empty `username` and `password`
-keys; other keys are ignored. Credentials are checked from watched state on
-every request and can be rotated without restarting ksg. Comparison uses
-constant-time SHA-256 digests.
+An authentication Secret must contain a non-empty `username` and a `password`
+of at least 16 bytes; other keys are ignored. Generate the password, for
+example with `openssl rand -base64 32`. The delivery endpoint has no rate
+limit; a long random password makes online guessing pointless instead.
+Credentials are checked from watched state on every request and can be
+rotated without restarting ksg. Comparison uses constant-time SHA-256 digests.
+
+A Secret that breaks these rules makes its exposure answer `503` with reason
+`auth_secret_malformed`. The request log names the rule in its `detail`
+field, never the value.
 
 A missing or malformed exposure credential Secret makes only that exposure
 return `503`. In contrast, `metrics.auth` must be valid at startup; otherwise
@@ -206,6 +218,12 @@ runtime state: ksg continues watching and serves it once created. If
 the Kubernetes API becomes unavailable, the last known state remains in
 memory and is served; freshness and connection metrics show the outage.
 Secret values are never written to disk or logged.
+
+If the API instead answers `401` or `403` to a list or get, ksg discards that
+Secret's cached state and its exposures answer `503`. Revoking ksg's Role,
+RoleBinding or ServiceAccount therefore stops it serving within about one
+reconciliation interval, not only at the next restart. Clients keep the files
+they already installed, and serving resumes once access is restored.
 
 ## Client addresses, proxies, and NAT
 
@@ -355,3 +373,4 @@ On `SIGTERM` or `SIGINT`, readiness is disabled, in-flight requests get up to
   version and cannot form one atomic exposure.
 - Configuration reload is not supported; restart after changes.
 - During a Kubernetes API outage, last-known values continue to be served.
+  Only an explicit `401` or `403` from the API drops them.

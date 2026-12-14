@@ -16,6 +16,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -173,6 +174,36 @@ func TestStatusErrorsExplainWhatToCheck(t *testing.T) {
 				t.Fatalf("err = %q", err)
 			}
 		})
+	}
+}
+
+// ksg never redirects, so a redirect means gateway.url is wrong. Following it
+// would send the credentials again, possibly over plain HTTP.
+func TestRedirectsAreNotFollowed(t *testing.T) {
+	var followed atomic.Bool
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		followed.Store(true)
+	}))
+	defer target.Close()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, target.URL+"/elsewhere?token=sso-token-4711", http.StatusTemporaryRedirect)
+	}))
+	defer srv.Close()
+
+	_, err := fetch(t, newClient(t, srv.URL, ""), "my-cert", "")
+	if err == nil {
+		t.Fatal("a redirect produced no error")
+	}
+	for _, want := range []string{"307", "refused to follow a redirect", target.URL + "/elsewhere", "gateway.url"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("err = %q, want it to mention %q", err, want)
+		}
+	}
+	if strings.Contains(err.Error(), "sso-token-4711") {
+		t.Fatalf("err = %q: the redirect's query string was kept", err)
+	}
+	if followed.Load() {
+		t.Fatal("the redirect was followed")
 	}
 }
 

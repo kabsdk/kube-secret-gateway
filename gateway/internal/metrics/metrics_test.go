@@ -89,7 +89,7 @@ func newFixture(t *testing.T, seed func(api *kubetest.FakeAPI)) *fixture {
 func seedAll(api *kubetest.FakeAPI) {
 	api.Apply(certRef, map[string][]byte{"tls.crt": []byte("C"), "tls.key": []byte("K")})
 	api.Apply(matrixRef, map[string][]byte{"tls.crt": []byte("C"), "tls.key": []byte("K")})
-	api.Apply(authRef, map[string][]byte{"username": []byte("u"), "password": []byte("p")})
+	api.Apply(authRef, map[string][]byte{"username": []byte("u"), "password": []byte("long-enough-password")})
 }
 
 // value returns the value of the series name{labels}, and whether it exists.
@@ -182,10 +182,10 @@ func TestAuthSecretPresenceAndValidity(t *testing.T) {
 	expectValue(t, f, valid, labels, 0)
 	expectValue(t, f, "kube_secret_gateway_exposure_healthy", map[string]string{"exposure": "my-cert"}, 0)
 
-	f.api.Apply(authRef, map[string][]byte{"password": []byte("p")}) // username missing
+	f.api.Apply(authRef, map[string][]byte{"password": []byte("long-enough-password")}) // username missing
 	expectValue(t, f, valid, labels, 0)
 
-	f.api.Apply(authRef, map[string][]byte{"username": []byte("u"), "password": []byte("p")})
+	f.api.Apply(authRef, map[string][]byte{"username": []byte("u"), "password": []byte("long-enough-password")})
 	expectValue(t, f, valid, labels, 1)
 	expectValue(t, f, "kube_secret_gateway_exposure_healthy", map[string]string{"exposure": "my-cert"}, 1)
 
@@ -193,7 +193,7 @@ func TestAuthSecretPresenceAndValidity(t *testing.T) {
 	expectValue(t, f, present, labels, 0)
 	expectValue(t, f, valid, labels, 0)
 
-	f.api.Apply(authRef, map[string][]byte{"username": []byte("u"), "password": []byte("p")})
+	f.api.Apply(authRef, map[string][]byte{"username": []byte("u"), "password": []byte("long-enough-password")})
 	expectValue(t, f, present, labels, 1)
 }
 

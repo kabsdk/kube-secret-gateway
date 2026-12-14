@@ -157,6 +157,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 type outcome struct {
 	name   string // configured exposure name; empty if none matched
 	key    string // missing configured key, when unhealthy
+	detail string // why the authentication Secret is malformed; never a value
 	client netip.Addr
 	peer   netip.Addr
 	status int
@@ -244,6 +245,7 @@ func (h *Handler) handleRequest(w http.ResponseWriter, r *http.Request, o *outco
 	}
 	verifier, err := auth.NewBasic(authSecret.Data)
 	if err != nil {
+		o.detail = err.Error()
 		fail(http.StatusServiceUnavailable, ReasonAuthSecretMalformed)
 		return
 	}
@@ -324,11 +326,15 @@ func exposureBody(data map[string][]byte, configured []string) (missing string, 
 //
 // A plain hash of the value would let anyone who sees the header, but not
 // the body (a "curl -v" in a CI log, a proxy logging response headers), test
-// guesses offline, which matters for short values such as passwords. The UID
-// is random, known only to those who can read the Secret from the API, and
-// the same on every replica, so the tag still changes exactly when the value
-// changes. Recreating a Secret gives it a new UID, which costs clients one
-// extra download.
+// guesses offline, which matters for short values such as passwords. Keying
+// with the UID raises that bar: the UID is random and the same on every
+// replica, so the tag still changes exactly when the value changes. It is not
+// a secret, though. It appears in Events, owner references, audit logs and
+// GitOps tools that show metadata but hide data, so someone holding both a
+// leaked UID and a logged ETag can still test guesses for a short value. Only
+// clients that passed the network and authentication checks ever receive a
+// tag. Recreating a Secret gives it a new UID, which costs clients one extra
+// download.
 func ETag(value []byte, uid types.UID) string {
 	mac := hmac.New(sha256.New, []byte(uid))
 	mac.Write(value)
@@ -380,11 +386,14 @@ func writeError(w http.ResponseWriter, status int) {
 func (h *Handler) finish(r *http.Request, o *outcome, elapsed time.Duration) {
 	h.observer.ObserveRequest(o.name, o.status, o.reason)
 
-	attrs := make([]slog.Attr, 0, 9)
+	attrs := make([]slog.Attr, 0, 10)
 	if o.name != "" {
 		attrs = append(attrs, slog.String("exposure", o.name))
 		if o.key != "" {
 			attrs = append(attrs, slog.String("key", o.key))
+		}
+		if o.detail != "" {
+			attrs = append(attrs, slog.String("detail", o.detail))
 		}
 	} else {
 		// Only the path is logged: never the query string or any header.
