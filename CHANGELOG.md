@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Noted that verifying agent attestations with `gh attestation` needs GitHub
+  CLI 2.49.0 or newer.
+
 ## [v0.3.0] - 2026-12-14
 
 ### Breaking
